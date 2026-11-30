@@ -1,11 +1,14 @@
 import csv
+import sqlite3
 import struct
 import threading
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
-from cortitrack_app import (
+from CortiTrack_app import (
+    DEVICE_CSV_COLUMNS,
     MeasurementStore,
     decode_ble_payload,
     parse_value,
@@ -77,6 +80,60 @@ class CortiTrackTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "line 2"):
                 read_csv_measurements(csv_path)
+
+    def test_multi_sensor_csv_imports_each_present_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            csv_path = Path(directory) / "device.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as csv_file:
+                writer = csv.writer(csv_file)
+                writer.writerow(DEVICE_CSV_COLUMNS)
+                writer.writerow((
+                    "2026-11-05T08:30:00-05:00",
+                    "12.4", "nmol/L", "72", "bpm",
+                    "3.2", "uS", "33.1", "C", "morning",
+                ))
+                writer.writerow((
+                    "2026-11-05T09:30:00-05:00",
+                    "", "", "70", "bpm", "", "", "", "", "",
+                ))
+            readings = read_csv_measurements(csv_path)
+            self.assertEqual(
+                [reading["metric"] for reading in readings],
+                ["cortisol", "heart_rate", "skin_conductance", "temperature",
+                 "heart_rate"],
+            )
+            self.assertEqual(readings[-1]["unit"], "bpm")
+
+    def test_store_migrates_existing_cortisol_rows_and_clears_test_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "old.sqlite3"
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.execute("""
+                    CREATE TABLE measurements (
+                        id INTEGER PRIMARY KEY,
+                        timestamp TEXT NOT NULL,
+                        value REAL NOT NULL,
+                        unit TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        notes TEXT NOT NULL DEFAULT ''
+                    )
+                """)
+                connection.execute(
+                    "INSERT INTO measurements "
+                    "(timestamp, value, unit, source) VALUES (?, ?, ?, ?)",
+                    ("2026-11-05T08:30:00-05:00", 12.4, "nmol/L", "Manual"),
+                )
+            store = MeasurementStore(database)
+            self.assertEqual(store.recent()[0]["metric"], "cortisol")
+            store.add({
+                "timestamp": "2026-11-05T09:30:00-05:00",
+                "value": 72,
+                "unit": "bpm",
+                "metric": "heart_rate",
+                "source": "SIMULATED (test)",
+            })
+            self.assertEqual(store.delete_test_data(), 1)
+            self.assertEqual(len(store.all()), 1)
 
 
 if __name__ == "__main__":

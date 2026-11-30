@@ -56,10 +56,26 @@ information.
 
 ## CSV format
 
-Import files must have these headers: `timestamp,cortisol,unit,notes`. Timestamps
-should be ISO 8601 (for example `2026-11-05T08:30:00-05:00`). Supported units are
-`nmol/L`, `µg/dL`, and `µg/L`. Invalid rows reject the import rather than being
-silently skipped. Exports use the same columns.
+The dashboard accepts multi-sensor CSV files with this header:
+
+```text
+timestamp,cortisol,cortisol_unit,heart_rate,heart_rate_unit,skin_conductance,skin_conductance_unit,temperature,temperature_unit,notes
+```
+
+Each sensor column is optional per row; blank values are ignored. Default units
+are `nmol/L`, `bpm`, `uS`, and `C` respectively. Cortisol also accepts the
+existing `mcg/dL` unit. Timestamps should be ISO 8601 (for example
+`2026-11-05T08:30:00-05:00`). The upload tab can save a blank CSV template.
+Legacy `timestamp,cortisol,unit,notes` files are still accepted. Invalid rows
+reject the import rather than being silently skipped. Exports use the new
+multi-sensor format.
+
+The Cortisol and Heart Rate tabs show bar charts with Day, Week, Month, Year,
+and All ranges. Overview shows Cortisol, Heart Rate, Skin Conductance, and Skin
+Temperature charts. The **Simulate Test Data** button adds clearly labeled
+synthetic readings for all four charts; **Clear Test Data** removes only those
+synthetic readings. Actual heart-rate, conductance, and temperature readings
+appear only after supported data is imported.
 
 The local database is stored at `~/.cortitrack/measurements.sqlite3`. Back it up
 or export a CSV to retain a copy.
