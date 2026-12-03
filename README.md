@@ -40,12 +40,16 @@ characteristic UUID, then choose the payload format:
 - **UTF-8 number**: a notification containing a number such as `12.4`
 - **Float32 little-endian**: a four-byte IEEE 754 float, little-endian
 - **Float32 big-endian**: a four-byte IEEE 754 float, big-endian
+- **JSON object**: `{"cortisol":12.4,"heart_rate":72}`
+- **CSV pair**: `12.4,72` (Cortisol, then Heart Rate)
+- **Float32 pair**: two IEEE 754 floats (Cortisol, then Heart Rate)
 
-Select the unit reported by the device before connecting. CortiTrack listens for
-notifications; it does not configure the device, perform calibration, or infer
-units. Check your device documentation for its BLE address, characteristic, and
-payload format. Bluetooth availability and permissions depend on the operating
-system and adapter.
+The single-value formats record Cortisol only; the combined formats record both
+Cortisol and Heart Rate. Select the Cortisol unit reported by the device before
+connecting. CortiTrack listens for notifications; it does not configure the
+device, perform calibration, or infer units. Check your device documentation
+for its BLE address, characteristic, and payload format. Bluetooth availability
+and permissions depend on the operating system and adapter.
 
 The Tkinter version's sensor integrations live in `sensor_adapters.py`. A future
 hardware adapter can implement `SensorAdapter.run(...)` and send validated
@@ -70,12 +74,18 @@ Legacy `timestamp,cortisol,unit,notes` files are still accepted. Invalid rows
 reject the import rather than being silently skipped. Exports use the new
 multi-sensor format.
 
-The Cortisol and Heart Rate tabs show bar charts with Day, Week, Month, Year,
-and All ranges. Overview shows Cortisol, Heart Rate, Skin Conductance, and Skin
-Temperature charts. The **Simulate Test Data** button adds clearly labeled
-synthetic readings for all four charts; **Clear Test Data** removes only those
-synthetic readings. Actual heart-rate, conductance, and temperature readings
-appear only after supported data is imported.
+The Cortisol and Heart Rate tabs show line charts with hourly averages for the
+Day range and bar charts for Week, Month, Year, and All. Overview shows all
+four hourly metric series in one connected line graph, normalized independently
+to 0–100. The graph tabs have large Start/Stop controls above their graphs.
+Live Sensor Connection has moved to the Serial tab, alongside dummy
+BT Virtual and direct Serial IN panels. Direct Serial IN is a placeholder and
+does not connect yet. The Upload Data tab contains the **Demo** button, which
+adds clearly labeled synthetic readings for all four metrics, including hourly
+points for the Day graphs; **Clear Test Data** removes only those synthetic
+readings. Actual heart-rate,
+conductance, and temperature readings appear only after supported data is
+imported.
 
 The local database is stored at `~/.cortitrack/measurements.sqlite3`. Back it up
 or export a CSV to retain a copy.

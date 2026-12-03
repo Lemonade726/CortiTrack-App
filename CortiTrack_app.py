@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import json
 import math
 import queue
 import sqlite3
@@ -37,7 +38,15 @@ ASSETS_PATH = Path(__file__).parent / "Assets"
 LOGO_PATH = ASSETS_PATH / "cortitrack_logo_112.png"
 
 UNITS = ("nmol/L", "mcg/dL")
-BLE_FORMATS = ("UTF-8 number", "Float32 little-endian", "Float32 big-endian")
+BLE_FORMATS = (
+    "UTF-8 number",
+    "Float32 little-endian",
+    "Float32 big-endian",
+    "JSON object (cortisol, heart_rate)",
+    "CSV pair (cortisol,heart_rate)",
+    "Float32 pair little-endian",
+    "Float32 pair big-endian",
+)
 SENSOR_SOURCES = ("Demo (simulated)", "Bluetooth LE")
 CSV_COLUMNS = ("timestamp", "cortisol", "unit", "notes")
 DEVICE_CSV_COLUMNS = (
@@ -294,22 +303,71 @@ def decode_ble_payload(data, payload_format):
     raise ValueError(f"Unsupported BLE payload format: {payload_format}")
 
 
+def decode_ble_readings(data, payload_format):
+    """Decode one BLE notification into one or both sensor measurements."""
+    if payload_format == "JSON object (cortisol, heart_rate)":
+        try:
+            payload = json.loads(bytes(data).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("BLE JSON payload must be valid UTF-8 JSON.") from error
+        if not isinstance(payload, dict) or not {
+            "cortisol", "heart_rate"
+        }.issubset(payload):
+            raise ValueError(
+                "BLE JSON payload must include cortisol and heart_rate."
+            )
+        raw_values = (payload["cortisol"], payload["heart_rate"])
+    elif payload_format == "CSV pair (cortisol,heart_rate)":
+        fields = bytes(data).decode("utf-8").strip().split(",")
+        if len(fields) != 2:
+            raise ValueError(
+                "BLE CSV payload must contain cortisol,heart_rate."
+            )
+        raw_values = fields
+    elif payload_format in (
+        "Float32 pair little-endian", "Float32 pair big-endian"
+    ):
+        if len(data) != 8:
+            raise ValueError("BLE Float32 pair payload must be exactly 8 bytes.")
+        byte_order = "<" if payload_format.endswith("little-endian") else ">"
+        raw_values = struct.unpack(f"{byte_order}ff", bytes(data))
+    else:
+        return [("cortisol", decode_ble_payload(data, payload_format))]
+
+    try:
+        cortisol, heart_rate = (parse_value(value) for value in raw_values)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "BLE cortisol and heart_rate values must be finite, non-negative numbers."
+        ) from error
+    return [("cortisol", cortisol), ("heart_rate", heart_rate)]
+
+
 class DemoSensorAdapter:
-    """Creates clearly labeled simulated cortisol values for interface testing."""
+    """Creates clearly labeled simulated readings for interface testing."""
 
     def __init__(self, unit):
         self.unit = unit
 
     def run(self, stop_event, on_reading, on_status, on_error):
         on_status("Demo mode running — these are simulated test values.")
-        # A gentle changing pattern is only for testing the chart and UI.
-        value = 8.0
+        cortisol = 8.0
+        heart_rate = 72.0
         step = 0
         while not stop_event.wait(3.0):
-            value += (0.35 if step % 2 == 0 else -0.18)
-            value = max(0.1, value)
+            cortisol += (0.35 if step % 2 == 0 else -0.18)
+            cortisol = max(0.1, cortisol)
+            heart_rate += (2.0 if step % 2 == 0 else -1.0)
+            heart_rate = max(45.0, heart_rate)
             step += 1
-            on_reading(value, self.unit, "Demo (simulated)", "Simulated test data")
+            on_reading(
+                cortisol, self.unit, "Demo (simulated)",
+                "Simulated test data", "cortisol"
+            )
+            on_reading(
+                heart_rate, "bpm", "Demo (simulated)",
+                "Simulated test data", "heart_rate"
+            )
 
 
 class BleSensorAdapter:
@@ -331,8 +389,12 @@ class BleSensorAdapter:
     async def _run_async(self, stop_event, on_reading, on_status, on_error):
         def notification_handler(_sender, data):
             try:
-                value = decode_ble_payload(data, self.payload_format)
-                on_reading(value, self.unit, "Bluetooth LE", "BLE notification")
+                readings = decode_ble_readings(data, self.payload_format)
+                for metric, value in readings:
+                    unit = self.unit if metric == "cortisol" else METRICS[metric][1]
+                    on_reading(
+                        value, unit, "Bluetooth LE", "BLE notification", metric
+                    )
             except (ValueError, UnicodeDecodeError, struct.error) as error:
                 on_error(f"Could not decode BLE notification: {error}")
 
@@ -354,17 +416,19 @@ class BleSensorAdapter:
 
 # Custom-painted graph and heart-rate waveform
 class BarChart(QWidget):
-    """Draws timestamped sensor readings as a bar chart."""
+    """Draw timestamped sensor readings as bars or a line chart."""
 
     def __init__(self, metric, parent=None):
         super().__init__(parent)
         self.metric = metric
         self.points = []
+        self.line_mode = False
         self.setMinimumHeight(155)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def set_points(self, points):
+    def set_points(self, points, line_mode=False):
         self.points = list(points)
+        self.line_mode = line_mode
         self.update()
 
     def paintEvent(self, event):
@@ -399,39 +463,196 @@ class BarChart(QWidget):
             )
             return
 
-        # Keep bars readable even if the database contains many historical readings.
-        visible_points = self.points[-24:]
+        # Keep charts readable while showing the span of an imported recording.
+        # Evenly sample large CSV datasets instead of showing only their final seconds.
+        if len(self.points) > 48:
+            indexes = sorted({round(i * (len(self.points) - 1) / 47) for i in range(48)})
+            visible_points = [self.points[i] for i in indexes]
+        else:
+            visible_points = self.points
         values = [point["value"] for point in visible_points]
         maximum = max(max(values), 1.0) * 1.12
-        slot_width = (right - left) / len(values)
-        bar_width = min(46.0, max(7.0, slot_width * 0.82))
-        painter.setPen(Qt.NoPen)
-        for index, value in enumerate(values):
-            bar_height = max(3.0, (bottom - top) * value / maximum)
-            x = left + index * slot_width + (slot_width - bar_width) / 2
+        if self.line_mode:
+            line_color = QColor(METRICS[self.metric][2])
             if self.metric == "heart_rate":
-                bar_gradient = QLinearGradient(0, bottom, 0, bottom - bar_height)
-                bar_gradient.setColorAt(0, QColor("#FC003B"))
-                bar_gradient.setColorAt(1, QColor("#FFB000"))
-                painter.setBrush(QBrush(bar_gradient))
+                line_gradient = QLinearGradient(0, bottom, 0, top)
+                line_gradient.setColorAt(0, QColor("#FC003B"))
+                line_gradient.setColorAt(1, QColor("#FFB000"))
+                line_brush = QBrush(line_gradient)
             else:
-                painter.setBrush(QColor(METRICS[self.metric][2]))
-            painter.drawRoundedRect(
-                QRectF(x, bottom - bar_height, bar_width, bar_height), 3, 3
-            )
+                line_brush = QBrush(line_color)
+
+            line_points = []
+            for index, value in enumerate(values):
+                x = (
+                    (left + right) / 2
+                    if len(values) == 1
+                    else left + index * (right - left) / (len(values) - 1)
+                )
+                y = bottom - (bottom - top) * value / maximum
+                line_points.append(QPointF(x, y))
+
+            painter.setPen(QPen(line_brush, 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            for start, end in zip(line_points, line_points[1:]):
+                painter.drawLine(start, end)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(line_brush)
+            for point in line_points:
+                painter.drawEllipse(point, 4, 4)
+        else:
+            slot_width = (right - left) / len(values)
+            bar_width = min(46.0, max(7.0, slot_width * 0.82))
+            painter.setPen(Qt.NoPen)
+            for index, value in enumerate(values):
+                bar_height = max(3.0, (bottom - top) * value / maximum)
+                x = left + index * slot_width + (slot_width - bar_width) / 2
+                if self.metric == "heart_rate":
+                    bar_gradient = QLinearGradient(0, bottom, 0, bottom - bar_height)
+                    bar_gradient.setColorAt(0, QColor("#FC003B"))
+                    bar_gradient.setColorAt(1, QColor("#FFB000"))
+                    painter.setBrush(QBrush(bar_gradient))
+                else:
+                    painter.setBrush(QColor(METRICS[self.metric][2]))
+                painter.drawRoundedRect(
+                    QRectF(x, bottom - bar_height, bar_width, bar_height), 3, 3
+                )
 
         painter.setPen(label_color)
         painter.setFont(QFont("Arial Rounded MT Bold", 9))
         painter.drawText(4, top + 5, f"{maximum:.3g}")
         painter.drawText(24, bottom, "0")
+        label_format = "%I %p" if self.line_mode else "%b %d"
         first = datetime.fromisoformat(
             visible_points[0]["timestamp"]
-        ).astimezone().strftime("%b %d")
+        ).astimezone().strftime(label_format)
         last = datetime.fromisoformat(
             visible_points[-1]["timestamp"]
-        ).astimezone().strftime("%b %d")
+        ).astimezone().strftime(label_format)
         painter.drawText(left, height - 10, first)
         painter.drawText(max(left, right - 55), height - 10, last)
+
+
+class OverviewLineChart(QWidget):
+    """Draw all daily metrics as normalized, connected line series."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.series = {metric: [] for metric in METRICS}
+        self.setMinimumHeight(300)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def set_series(self, series):
+        self.series = {
+            metric: list(series.get(metric, []))
+            for metric in METRICS
+        }
+        self.update()
+
+    def _series_brush(self, metric, top, bottom):
+        if metric == "heart_rate":
+            gradient = QLinearGradient(0, bottom, 0, top)
+            gradient.setColorAt(0, QColor("#FC003B"))
+            gradient.setColorAt(1, QColor("#FFB000"))
+            return QBrush(gradient)
+        return QBrush(QColor(METRICS[metric][2]))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(COLORS["panel"]))
+
+        width, height = self.width(), self.height()
+        left, right, top, bottom = 54, width - 18, 58, height - 38
+        if right <= left or bottom <= top:
+            return
+
+        axis_color = QColor(COLORS["dark_blue"])
+        label_color = QColor(COLORS["teal_dark"])
+        painter.setFont(QFont("Arial Rounded MT Bold", 9))
+        cell_width = (right - left) / len(METRICS)
+        for index, (metric, (name, unit, _)) in enumerate(METRICS.items()):
+            legend_brush = self._series_brush(metric, top, bottom)
+            x = left + index * cell_width
+            painter.setPen(QPen(legend_brush, 3, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(x + 2, 27), QPointF(x + 23, 27))
+            painter.setPen(label_color)
+            painter.drawText(
+                QRectF(x + 30, 16, cell_width - 32, 24),
+                Qt.AlignVCenter | Qt.AlignLeft,
+                f"{name} ({unit})",
+            )
+
+        painter.setFont(QFont("Arial Rounded MT Bold", 9))
+        for level in (0, 25, 50, 75, 100):
+            y = bottom - (bottom - top) * level / 100
+            painter.setPen(QPen(QColor("#B9DCD9"), 1))
+            painter.drawLine(QPointF(left, y), QPointF(right, y))
+            painter.setPen(label_color)
+            painter.drawText(8, int(y + 4), str(level))
+        painter.setPen(QPen(axis_color, 2))
+        painter.drawLine(left, top, left, bottom)
+        painter.drawLine(left, bottom, right, bottom)
+
+        all_times = [
+            datetime.fromisoformat(point["timestamp"]).astimezone().timestamp()
+            for points in self.series.values()
+            for point in points
+        ]
+        if not all_times:
+            painter.setPen(label_color)
+            painter.drawText(
+                QRectF(left, top, right - left, bottom - top),
+                Qt.AlignCenter,
+                "No daily sensor data yet",
+            )
+            return
+
+        first_time, last_time = min(all_times), max(all_times)
+        time_span = last_time - first_time
+        for metric, points in self.series.items():
+            if not points:
+                continue
+            ordered_points = sorted(
+                points,
+                key=lambda point: datetime.fromisoformat(
+                    point["timestamp"]
+                ).astimezone().timestamp(),
+            )
+            values = [point["value"] for point in ordered_points]
+            minimum, maximum = min(values), max(values)
+            line_points = []
+            for point, value in zip(ordered_points, values):
+                timestamp = datetime.fromisoformat(
+                    point["timestamp"]
+                ).astimezone().timestamp()
+                x = (
+                    (left + right) / 2
+                    if time_span == 0
+                    else left + (timestamp - first_time) / time_span * (right - left)
+                )
+                normalized = (
+                    50 if maximum == minimum
+                    else (value - minimum) / (maximum - minimum) * 100
+                )
+                y = bottom - (bottom - top) * normalized / 100
+                line_points.append(QPointF(x, y))
+
+            series_brush = self._series_brush(metric, top, bottom)
+            painter.setPen(QPen(
+                series_brush, 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin
+            ))
+            for start, end in zip(line_points, line_points[1:]):
+                painter.drawLine(start, end)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(series_brush)
+            for point in line_points:
+                painter.drawEllipse(point, 4, 4)
+
+        painter.setPen(label_color)
+        first_label = datetime.fromtimestamp(first_time).astimezone().strftime("%I %p")
+        last_label = datetime.fromtimestamp(last_time).astimezone().strftime("%I %p")
+        painter.drawText(left, height - 10, first_label)
+        painter.drawText(max(left, right - 55), height - 10, last_label)
 
 
 class HeartWave(QWidget):
@@ -670,6 +891,8 @@ class CortiTrackWindow(QMainWindow):
         self.events = queue.Queue()
         self.sensor_stop = None
         self.sensor_thread = None
+        self.tracking_start_buttons = []
+        self.tracking_stop_buttons = []
 
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 680)
@@ -721,26 +944,20 @@ class CortiTrackWindow(QMainWindow):
         logo.setMinimumWidth(175)
         header.addWidget(logo)
 
-        self.header_demo_button = QPushButton("▶  LOAD DEMO DATA")
-        self.header_demo_button.setObjectName("demoButton")
-        self.header_demo_button.setMinimumSize(150, 44)
-        self.header_demo_button.setToolTip(
-            "Add clearly labeled simulated readings to preview all charts."
-        )
-        self.header_demo_button.clicked.connect(self.simulate_test_data)
-        header.addWidget(self.header_demo_button)
         header.addStretch(1)
 
-        # Create the four navigation buttons
+        # Create the navigation buttons
         self.nav_dashboard = AngularTabButton("CORTISOL")
         self.nav_sensor = AngularTabButton("HEART RATE")
         self.nav_readings = AngularTabButton("UPLOAD DATA")
+        self.nav_serial = AngularTabButton("SERIAL")
         self.nav_about = AngularTabButton("OVERVIEW")
 
         self.nav_buttons = [
             self.nav_dashboard,
             self.nav_sensor,
             self.nav_readings,
+            self.nav_serial,
             self.nav_about,
         ]
 
@@ -761,10 +978,11 @@ class CortiTrackWindow(QMainWindow):
         self.dashboard_page = QWidget()
         self.heart_rate_page = QWidget()
         self.readings_page = QWidget()
+        self.serial_page = QWidget()
         self.about_page = QWidget()
         for page in (
             self.dashboard_page, self.heart_rate_page,
-            self.readings_page, self.about_page
+            self.readings_page, self.serial_page, self.about_page
         ):
             self.pages.addWidget(page)
 
@@ -773,12 +991,14 @@ class CortiTrackWindow(QMainWindow):
         self.sensor_page = QWidget()
         self._build_readings_page()
         self._build_sensor_page()
+        self._build_serial_page()
         self._build_about_page()
 
         self.nav_dashboard.clicked.connect(lambda: self.show_page(0))
         self.nav_sensor.clicked.connect(lambda: self.show_page(1))
         self.nav_readings.clicked.connect(lambda: self.show_page(2))
-        self.nav_about.clicked.connect(lambda: self.show_page(3))
+        self.nav_serial.clicked.connect(lambda: self.show_page(3))
+        self.nav_about.clicked.connect(lambda: self.show_page(4))
 
         self.setStyleSheet(f"""
             QWidget#central {{
@@ -812,7 +1032,7 @@ class CortiTrackWindow(QMainWindow):
             QPushButton:hover {{
                 color: {COLORS['outer']};
             }}
-            QPushButton#demoButton {{
+            QPushButton#demoButton, QPushButton#clearTestDataButton {{
                 background: qlineargradient(
                     x1:0, y1:0, x2:1, y2:0,
                     stop:0 {COLORS['outer']}, stop:1 {COLORS['cyan']}
@@ -824,10 +1044,36 @@ class CortiTrackWindow(QMainWindow):
                 font-size: 12px;
                 font-weight: 900;
             }}
-            QPushButton#demoButton:hover {{
+            QPushButton#demoButton:hover, QPushButton#clearTestDataButton:hover {{
                 background: {COLORS['white']};
                 color: {COLORS['dark_purple']};
                 border: 2px solid {COLORS['outer']};
+            }}
+            QPushButton#trackingStart, QPushButton#trackingStop {{
+                color: white;
+                border: 2px solid {COLORS['white']};
+                border-radius: 12px;
+                padding: 10px 20px;
+                font-size: 16px;
+                font-weight: 900;
+            }}
+            QPushButton#trackingStart {{
+                background: {COLORS['teal_dark']};
+            }}
+            QPushButton#trackingStart:hover {{
+                background: {COLORS['teal']};
+                color: {COLORS['dark_blue']};
+            }}
+            QPushButton#trackingStop {{
+                background: {COLORS['red']};
+            }}
+            QPushButton#trackingStop:hover {{
+                background: #FF5A78;
+            }}
+            QPushButton#trackingStart:disabled, QPushButton#trackingStop:disabled {{
+                background: #888888;
+                color: #E5E5E5;
+                border-color: #AAAAAA;
             }}
             QFrame#panel {{
                 background: transparent;
@@ -946,12 +1192,32 @@ class CortiTrackWindow(QMainWindow):
         self.chart_unit.currentTextChanged.connect(self.draw_charts)
         title_row.addWidget(self.chart_unit)
         chart_layout.addLayout(title_row)
+        self._add_tracking_controls(chart_layout)
 
         self.cortisol_chart = BarChart("cortisol")
         self.chart = self.cortisol_chart
         self._add_period_controls(chart_layout, "cortisol")
         chart_layout.addWidget(self.chart, 1)
         layout.addWidget(chart_panel, 1)
+
+    def _add_tracking_controls(self, layout):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        start_button = QPushButton("START TRACKING")
+        start_button.setObjectName("trackingStart")
+        start_button.setMinimumSize(190, 58)
+        start_button.clicked.connect(self.start_sensor)
+        stop_button = QPushButton("STOP TRACKING")
+        stop_button.setObjectName("trackingStop")
+        stop_button.setMinimumSize(190, 58)
+        stop_button.setEnabled(False)
+        stop_button.clicked.connect(self.stop_sensor)
+        self.tracking_start_buttons.append(start_button)
+        self.tracking_stop_buttons.append(stop_button)
+        row.addStretch(1)
+        row.addWidget(start_button)
+        row.addWidget(stop_button)
+        layout.addLayout(row)
 
     def _build_heart_rate_page(self):
         layout = QVBoxLayout(self.heart_rate_page)
@@ -967,6 +1233,13 @@ class CortiTrackWindow(QMainWindow):
         title = QLabel("HEART RATE · BPM")
         title.setObjectName("heartCaption")
         panel_layout.addWidget(title)
+        self._add_tracking_controls(panel_layout)
+
+        # Dedicated pulse window, based on the earlier HeartRatePanel concept.
+        self.pulse_panel = HeartRatePanel()
+        self.pulse_panel.setMinimumHeight(185)
+        panel_layout.addWidget(self.pulse_panel, 0)
+
         self.heart_rate_chart = BarChart("heart_rate")
         self._add_period_controls(panel_layout, "heart_rate")
         panel_layout.addWidget(self.heart_rate_chart, 1)
@@ -976,7 +1249,7 @@ class CortiTrackWindow(QMainWindow):
         if not hasattr(self, "chart_periods"):
             self.chart_periods = {}
             self.period_buttons = {}
-        self.chart_periods.setdefault(series, "Month")
+        self.chart_periods.setdefault(series, "All" if series == "heart_rate" else "Month")
         row = QHBoxLayout()
         row.setSpacing(9)
         row.addWidget(QLabel("RANGE"))
@@ -1028,9 +1301,19 @@ class CortiTrackWindow(QMainWindow):
         import_button.clicked.connect(self.import_csv)
         template_button = QPushButton("SAVE CSV TEMPLATE")
         template_button.clicked.connect(self.save_csv_template)
-        self.simulate_button = QPushButton("SIMULATE TEST DATA")
+        self.simulate_button = QPushButton("Demo")
+        self.simulate_button.setObjectName("demoButton")
+        self.simulate_button.setMinimumSize(150, 44)
+        self.simulate_button.setToolTip(
+            "Add clearly labeled simulated readings to preview all charts."
+        )
         self.simulate_button.clicked.connect(self.simulate_test_data)
         self.clear_simulation_button = QPushButton("CLEAR TEST DATA")
+        self.clear_simulation_button.setObjectName("clearTestDataButton")
+        self.clear_simulation_button.setMinimumSize(150, 44)
+        self.clear_simulation_button.setToolTip(
+            "Remove the synthetic readings loaded by Demo."
+        )
         self.clear_simulation_button.clicked.connect(self.clear_test_data)
         upload_buttons.addWidget(import_button)
         upload_buttons.addWidget(template_button)
@@ -1077,7 +1360,6 @@ class CortiTrackWindow(QMainWindow):
         toolbar.addStretch(1)
         layout.addLayout(toolbar)
 
-        layout.addWidget(self.sensor_page)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Date & time", "Metric", "Value", "Unit", "Source", "Notes"]
@@ -1145,47 +1427,94 @@ class CortiTrackWindow(QMainWindow):
         layout.addStretch(1)
         self.update_sensor_fields()
 
-    def _build_about_page(self):
-        page_layout = QVBoxLayout(self.about_page)
-        page_layout.setContentsMargins(0, 0, 0, 0)
-        page_layout.setSpacing(0)
-
-        # Scroll rather than squeezing four cards against the decorative outer border.
+    def _build_serial_page(self):
+        layout = QVBoxLayout(self.serial_page)
+        layout.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         content = QWidget()
-        layout = QGridLayout(content)
-        layout.setContentsMargins(5, 5, 12, 12)
-        layout.setHorizontalSpacing(14)
-        layout.setVerticalSpacing(14)
-        self.overview_charts = {}
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(10)
 
-        for position, metric in enumerate(METRICS):
-            label, unit, _ = METRICS[metric]
-            panel = GradientBorderFrame(COLORS["panel"], border_width=4)
-            panel.setObjectName("panel")
-            panel.setMinimumSize(0, 235)
-            inner = QVBoxLayout(panel)
-            inner.setContentsMargins(18, 14, 18, 14)
-            inner.setSpacing(6)
-            title = QLabel(f"{label.upper()} · {unit}")
-            title.setObjectName("panelTitle")
-            inner.addWidget(title)
-            chart = BarChart(metric)
-            chart.setMinimumHeight(155)
-            inner.addWidget(chart, 1)
-            self.overview_charts[metric] = chart
-            layout.addWidget(panel, position // 2, position % 2)
+        content_layout.addWidget(self.sensor_page)
 
-        layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(1, 1)
-        layout.setRowStretch(0, 1)
-        layout.setRowStretch(1, 1)
+        bluetooth_title = QLabel("BLUETOOTH (BT VIRTUAL)")
+        bluetooth_title.setObjectName("panelTitle")
+        content_layout.addWidget(bluetooth_title)
+        panel = GradientBorderFrame(COLORS["panel"])
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(20, 20, 20, 20)
+        panel_layout.setSpacing(12)
+        panel_layout.addWidget(QLabel(
+            "Bluetooth (BT Virtual) serial input is reserved here for future "
+            "use. This is a dummy placeholder; no device is connected and "
+            "there is no serial data configured yet."
+        ))
+        self.serial_status = QLabel(
+            "Status: BT Virtual dummy — waiting for device setup."
+        )
+        self.serial_status.setObjectName("infoText")
+        self.serial_status.setWordWrap(True)
+        panel_layout.addWidget(self.serial_status)
+        self.serial_connect_button = QPushButton("CONNECT")
+        self.serial_connect_button.setEnabled(False)
+        panel_layout.addWidget(self.serial_connect_button)
+        content_layout.addWidget(panel)
+
+        serial_in_panel = GradientBorderFrame(COLORS["panel"])
+        serial_in_panel.setObjectName("panel")
+        serial_in_form = QFormLayout(serial_in_panel)
+        serial_in_form.setContentsMargins(20, 20, 20, 20)
+        serial_in_form.setSpacing(12)
+        serial_in_title = QLabel("SERIAL IN · DIRECT CONNECTION")
+        serial_in_title.setObjectName("panelTitle")
+        serial_in_form.addRow(serial_in_title)
+
+        self.serial_port_input = QLineEdit()
+        self.serial_port_input.setPlaceholderText("COM port, e.g. COM3")
+        serial_in_form.addRow("Port", self.serial_port_input)
+        self.serial_baud_rate = QComboBox()
+        self.serial_baud_rate.addItems(
+            ("9600", "19200", "38400", "57600", "115200")
+        )
+        serial_in_form.addRow("Baud rate", self.serial_baud_rate)
+
+        self.serial_in_status = QLabel(
+            "Direct Serial IN is a placeholder and is not connected yet."
+        )
+        self.serial_in_status.setWordWrap(True)
+        serial_in_form.addRow("Status", self.serial_in_status)
+        self.serial_in_connect_button = QPushButton("CONNECT DIRECT SERIAL")
+        self.serial_in_connect_button.setEnabled(False)
+        serial_in_form.addRow(self.serial_in_connect_button)
+        content_layout.addWidget(serial_in_panel)
+        content_layout.addStretch(1)
+
         scroll.setWidget(content)
-        page_layout.addWidget(scroll)
+        layout.addWidget(scroll)
+
+    def _build_about_page(self):
+        page_layout = QVBoxLayout(self.about_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(10)
+
+        title = QLabel("DAILY OVERVIEW · NORMALIZED HOURLY TRENDS (0–100)")
+        title.setObjectName("panelTitle")
+        page_layout.addWidget(title)
+        self._add_tracking_controls(page_layout)
+
+        panel = GradientBorderFrame(COLORS["panel"], border_width=4)
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(18, 14, 18, 14)
+        self.overview_chart = OverviewLineChart()
+        panel_layout.addWidget(self.overview_chart, 1)
+        page_layout.addWidget(panel, 1)
 
 
     # Navigation and input handling
@@ -1276,6 +1605,8 @@ class CortiTrackWindow(QMainWindow):
                 timespec="seconds"
             )
             for metric, value_for_day in values.items():
+                if days_ago == 0:
+                    continue
                 demo_readings.append({
                     "timestamp": timestamp,
                     "value": value_for_day(days_ago),
@@ -1283,6 +1614,27 @@ class CortiTrackWindow(QMainWindow):
                     "metric": metric,
                     "source": "SIMULATED (test)",
                     "notes": "Synthetic UI test data; not a device measurement.",
+                })
+        for hours_ago in range(23, -1, -1):
+            timestamp = (now - timedelta(hours=hours_ago)).isoformat(
+                timespec="seconds"
+            )
+            hour_index = 23 - hours_ago
+            phase = 2 * math.pi * hour_index / 24
+            hourly_values = {
+                "cortisol": 8.0 + 2.0 * math.sin(phase),
+                "heart_rate": 70.0 + 8.0 * math.cos(phase),
+                "skin_conductance": 2.5 + 0.7 * math.sin(phase + math.pi / 4),
+                "temperature": 33.0 + 0.4 * math.cos(phase - math.pi / 3),
+            }
+            for metric, value in hourly_values.items():
+                demo_readings.append({
+                    "timestamp": timestamp,
+                    "value": value,
+                    "unit": METRICS[metric][1],
+                    "metric": metric,
+                    "source": "SIMULATED (test)",
+                    "notes": "Synthetic hourly test data; not a device measurement.",
                 })
         try:
             # Replace the previous demo batch so repeated clicks do not stack duplicates.
@@ -1294,9 +1646,9 @@ class CortiTrackWindow(QMainWindow):
         self.refresh()
         QMessageBox.information(
             self, "Simulation complete",
-            "Synthetic readings for all four sensors were added to test the "
-            "graphs and overview. They are labeled SIMULATED (test); use "
-            "CLEAR TEST DATA to remove them."
+            "Synthetic readings for all four sensors were added, including "
+            "hourly samples for all four Day graphs. They "
+            "are labeled SIMULATED (test); use CLEAR TEST DATA to remove them."
         )
 
     def clear_test_data(self):
@@ -1346,9 +1698,13 @@ class CortiTrackWindow(QMainWindow):
     # events through a queue; process_events updates Qt widgets safely.
     def toggle_sensor(self):
         if self.sensor_thread and self.sensor_thread.is_alive():
-            if self.sensor_stop:
-                self.sensor_stop.set()
-            self.sensor_status.setText("Stopping sensor…")
+            self.stop_sensor()
+            return
+
+        self.start_sensor()
+
+    def start_sensor(self):
+        if self.sensor_thread and self.sensor_thread.is_alive():
             return
 
         unit = self.unit_input.currentText()
@@ -1383,7 +1739,7 @@ class CortiTrackWindow(QMainWindow):
             )
 
         self.sensor_stop = threading.Event()
-        self.sensor_button.setText("STOP TRACKING")
+        self._set_tracking_state(True)
         self.sensor_status.setText("Starting sensor…")
         self.sensor_thread = threading.Thread(
             target=self.run_sensor,
@@ -1391,6 +1747,21 @@ class CortiTrackWindow(QMainWindow):
             daemon=True,
         )
         self.sensor_thread.start()
+
+    def stop_sensor(self):
+        if self.sensor_thread and self.sensor_thread.is_alive():
+            if self.sensor_stop:
+                self.sensor_stop.set()
+            self.sensor_status.setText("Stopping sensor…")
+
+    def _set_tracking_state(self, running):
+        for button in self.tracking_start_buttons:
+            button.setEnabled(not running)
+        for button in self.tracking_stop_buttons:
+            button.setEnabled(running)
+        self.sensor_button.setText(
+            "STOP TRACKING" if running else "START TRACKING"
+        )
 
     def run_sensor(self, adapter, stop_event):
         try:
@@ -1405,12 +1776,13 @@ class CortiTrackWindow(QMainWindow):
         finally:
             self.events.put(("disconnected", "Sensor disconnected."))
 
-    def on_sensor_reading(self, value, unit, source, notes):
+    def on_sensor_reading(self, value, unit, source, notes, metric="cortisol"):
         try:
             measurement = {
                 "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "value": parse_value(value),
                 "unit": unit,
+                "metric": metric,
                 "source": source,
                 "notes": notes,
             }
@@ -1435,7 +1807,7 @@ class CortiTrackWindow(QMainWindow):
                     QMessageBox.critical(self, "Sensor error", detail)
                 elif event == "disconnected":
                     self.sensor_status.setText(detail)
-                    self.sensor_button.setText("START TRACKING")
+                    self._set_tracking_state(False)
                     self.refresh()
         except queue.Empty:
             pass
@@ -1466,6 +1838,24 @@ class CortiTrackWindow(QMainWindow):
                 for column, value in enumerate(values):
                     self.table.setItem(row, column, QTableWidgetItem(value))
 
+        if hasattr(self, "pulse_panel"):
+            heart_readings = [
+                item for item in self.chart_measurements
+                if item.get("metric", "cortisol") == "heart_rate"
+            ]
+            if heart_readings:
+                latest_heart_reading = max(
+                    heart_readings,
+                    key=lambda item: (item["timestamp"], item.get("id", 0))
+                )
+                self.pulse_panel.number.setText(f"{latest_heart_reading['value']:.0f}")
+                self.pulse_panel.caption.setText(
+                    f"PULSE WINDOW · {latest_heart_reading['value']:.1f} BPM"
+                )
+            else:
+                self.pulse_panel.number.setText("—")
+                self.pulse_panel.caption.setText("PULSE WINDOW · WAITING FOR HEART-RATE DATA")
+
         self.draw_charts()
 
     def points_for(self, metric, period="All", unit=None):
@@ -1485,22 +1875,45 @@ class CortiTrackWindow(QMainWindow):
             ).astimezone()
             if cutoff is not None and timestamp < cutoff:
                 continue
-            points.append(measurement)
-        points.sort(key=lambda point: point["timestamp"])
+            points.append((timestamp, measurement))
+        points.sort(key=lambda point: point[0])
+
+        if period == "Day" and len(points) > 1 and (points[-1][0] - points[0][0]) > timedelta(hours=6):
+            hourly = {}
+            for timestamp, measurement in points:
+                hour = timestamp.replace(minute=0, second=0, microsecond=0)
+                bucket = hourly.setdefault(hour, [])
+                bucket.append(measurement["value"])
+
+            return [
+                {
+                    "timestamp": hour.isoformat(timespec="seconds"),
+                    "value": sum(values) / len(values),
+                }
+                for hour, values in sorted(hourly.items())
+            ]
+
+        points = [measurement for _, measurement in points]
         return points
 
     def draw_charts(self, *_):
         if not hasattr(self, "cortisol_chart"):
             return
         cortisol_unit = self.chart_unit.currentText()
-        self.cortisol_chart.set_points(self.points_for(
-            "cortisol", self.chart_periods["cortisol"], cortisol_unit
-        ))
-        self.heart_rate_chart.set_points(self.points_for(
-            "heart_rate", self.chart_periods["heart_rate"]
-        ))
-        for metric, chart in self.overview_charts.items():
-            chart.set_points(self.points_for(metric, "All"))
+        cortisol_period = self.chart_periods["cortisol"]
+        self.cortisol_chart.set_points(
+            self.points_for("cortisol", cortisol_period, cortisol_unit),
+            line_mode=cortisol_period == "Day",
+        )
+        heart_rate_period = self.chart_periods["heart_rate"]
+        self.heart_rate_chart.set_points(
+            self.points_for("heart_rate", heart_rate_period),
+            line_mode=heart_rate_period == "Day",
+        )
+        self.overview_chart.set_series({
+            metric: self.points_for(metric, "Day")
+            for metric in METRICS
+        })
 
     def closeEvent(self, event):
         if self.sensor_stop:
@@ -1518,4 +1931,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

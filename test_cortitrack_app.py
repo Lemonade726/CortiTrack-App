@@ -5,11 +5,16 @@ import threading
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from CortiTrack_app import (
+    CortiTrackWindow,
     DEVICE_CSV_COLUMNS,
     MeasurementStore,
+    decode_ble_readings,
     decode_ble_payload,
     parse_value,
     read_csv_measurements,
@@ -35,6 +40,74 @@ class CortiTrackTests(unittest.TestCase):
         self.assertAlmostEqual(decode_ble_payload(big, "Float32 big-endian"), 4.25)
         with self.assertRaises(ValueError):
             decode_ble_payload(b"\x00", "Float32 little-endian")
+
+    def test_decode_ble_readings_supports_combined_cortisol_and_heart_rate(self):
+        expected = [("cortisol", 12.5), ("heart_rate", 72.0)]
+        self.assertEqual(
+            decode_ble_readings(
+                b'{"cortisol":12.5,"heart_rate":72}',
+                "JSON object (cortisol, heart_rate)",
+            ),
+            expected,
+        )
+        self.assertEqual(
+            decode_ble_readings(
+                b"12.5,72", "CSV pair (cortisol,heart_rate)"
+            ),
+            expected,
+        )
+        self.assertEqual(
+            decode_ble_readings(
+                struct.pack("<ff", 12.5, 72.0),
+                "Float32 pair little-endian",
+            ),
+            expected,
+        )
+        self.assertEqual(
+            decode_ble_readings(
+                struct.pack(">ff", 12.5, 72.0),
+                "Float32 pair big-endian",
+            ),
+            expected,
+        )
+        with self.assertRaisesRegex(ValueError, "must include cortisol"):
+            decode_ble_readings(
+                b'{"cortisol":12.5}',
+                "JSON object (cortisol, heart_rate)",
+            )
+
+    def test_demo_data_contains_hourly_day_graph_points(self):
+        store = SimpleNamespace(readings=[])
+        store.delete_test_data = lambda: 0
+        store.add_many = lambda readings: setattr(store, "readings", readings)
+        window = SimpleNamespace(store=store, refresh=lambda: None)
+
+        with patch("CortiTrack_app.QMessageBox.information"):
+            CortiTrackWindow.simulate_test_data(window)
+
+        for metric in (
+            "cortisol", "heart_rate", "skin_conductance", "temperature"
+        ):
+            with self.subTest(metric=metric):
+                points = [
+                    reading for reading in store.readings
+                    if reading["metric"] == metric
+                    and "hourly" in reading["notes"]
+                ]
+                hours = {
+                    datetime.fromisoformat(point["timestamp"]).replace(
+                        minute=0, second=0, microsecond=0
+                    )
+                    for point in points
+                }
+                self.assertEqual(len(points), 24)
+                self.assertEqual(len(hours), 24)
+                day_points = CortiTrackWindow.points_for(
+                    SimpleNamespace(chart_measurements=store.readings),
+                    metric,
+                    "Day",
+                )
+                self.assertEqual(len(day_points), 24)
 
     def test_demo_adapter_marks_generated_readings_as_simulated(self):
         stop_event = threading.Event()
